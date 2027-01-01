@@ -224,110 +224,301 @@ paymentFetch.interceptors.response.use(
   }
 );
 
-/* =========================================================
-   AUTO CREATE PAYMENT USER + ACCOUNT
-========================================================= */
 
-export const initializePaymentAccount = async (user) => {
+
+/*
+ * =========================================================
+ * PAYMENT ACCOUNT HELPERS
+ * =========================================================
+ */
+
+const parseStoredUser = () => {
   try {
-    if (!user?.email) return;
-
-    console.log("Initializing payment account for:", user.email);
-
-    /* ================= STEP 1: FETCH ACCOUNT USING EMAIL ================= */
-
-    const res = await paymentFetch.get(
-      `/account/users/?email=${user.email}`
+    return JSON.parse(
+      localStorage.getItem("user") || "{}"
+    );
+  } catch (error) {
+    console.error(
+      "Invalid stored user:",
+      error
     );
 
-    console.log("Get existing account:", res);
+    return {};
+  }
+};
 
-    /* FIXED PATH */
-    const items = res?.data?.items || [];
 
-    /* ================= STEP 2: FIND MATCHING ACCOUNT BY EMAIL ================= */
+const normalizeEmail = (email) => {
+  return String(email || "")
+    .trim()
+    .toLowerCase();
+};
 
-    const matchedUser = items.find(
-      (item) => item.email === user.email
+
+const extractAccountNumber = (response) => {
+  return (
+    response?.data?.account_number ||
+    response?.data?.data?.account_number ||
+    response?.account_number ||
+    response?.account?.account_number ||
+    response?.data?.account?.account_number ||
+    null
+  );
+};
+
+
+/*
+ * =========================================================
+ * INITIALIZE PAYMENT ACCOUNT
+ * =========================================================
+ */
+
+export const initializePaymentAccount = async (
+  user
+) => {
+  const email = normalizeEmail(user?.email);
+
+  if (!email) {
+    throw new Error(
+      "Payment account initialization requires a user email"
     );
-
-    if (matchedUser && matchedUser.accounts?.length) {
-
-    const bestAccount = matchedUser.accounts.reduce((prev, current) => {
-      return Number(current.balance) > Number(prev.balance)
-        ? current
-        : prev;
-    });
-
-    const accountNumber = bestAccount.account_number;
-
-    console.log("Selected Best Account:", accountNumber);
-
-    localStorage.setItem("accountNumber", accountNumber);
-
-    return accountNumber;
   }
 
-    console.log("No account found for email, creating user...");
+  console.log(
+    "Initializing payment account for:",
+    email
+  );
 
-    /* ================= STEP 3: CREATE USER IF ACCOUNT NOT FOUND ================= */
+  try {
+    /*
+     * -------------------------------------------------------
+     * STEP 1
+     * Find existing payment-service user
+     * -------------------------------------------------------
+     */
 
-    const fullName = user.userName || "User Default";
+    const existingResponse =
+      await paymentFetch.get(
+        "/account/users/",
+        {
+          params: { email },
+        }
+      );
 
-    const [first_name, ...rest] = fullName.split(" ");
-    const last_name = rest.join(" ") || "User";
+    const existingItems =
+      Array.isArray(
+        existingResponse?.data?.items
+      )
+        ? existingResponse.data.items
+        : [];
 
-    await paymentFetch.post("/account", {
-      email: user.email,
-      first_name,
-      last_name,
-      currency: "NGN",
-    });
+    console.log("Payment users returned:", existingItems.length);
 
-    console.log("Payment user created");
+    const matchedUser =
+      existingItems.find(
+        (item) =>
+          normalizeEmail(item?.email) === email
+      );
 
-    const userRes = await paymentFetch.get(
-      `/account/users/?email=${user.email}`
-    );
+    /*
+     * -------------------------------------------------------
+     * STEP 2
+     * Existing user + existing account
+     * -------------------------------------------------------
+     */
 
-    /* FIXED PATH AGAIN */
-    const newItems = userRes?.data?.items || [];
+    if (
+      matchedUser &&
+      Array.isArray(matchedUser.accounts) &&
+      matchedUser.accounts.length > 0
+    ) {
+      /*
+       * Prefer the first valid existing account.
+       */
+      const existingAccount =
+        matchedUser.accounts.find(
+          (account) =>
+            account?.account_number
+        );
 
-    const newMatchedUser = newItems.find(
-      (item) => item.email === user.email
-    );
+      if (existingAccount?.account_number) {
+        const accountNumber =
+          existingAccount.account_number;
 
-    const userId = newMatchedUser?.id;
+        localStorage.setItem("accountNumber", accountNumber);
 
-    if (!userId) {
-      console.error("User ID missing from:", newMatchedUser);
-      throw new Error("User ID not found");
+        console.log("Existing payment account:", accountNumber);
+        return accountNumber;
+      }
     }
 
-    /* ================= STEP 4: CREATE ACCOUNT ================= */
+    /*
+     * -------------------------------------------------------
+     * STEP 3
+     * Create payment user if necessary
+     * -------------------------------------------------------
+     */
 
-    const accountRes = await paymentFetch.post("/account/account", {
-      account_name: fullName,
-      currency: "NGN",
-      type: "saving",
-      user_id: Number(userId),
-    });
+    let paymentUserId = matchedUser?.id;
 
-    const newAccount =
-      accountRes?.data?.account_number ||
-      accountRes?.data?.data?.account_number;
+    if (!paymentUserId) {
+      const fullName =
+        user?.userName ||
+        user?.fullName ||
+        "User";
 
-    console.log("New account created:", newAccount);
+      const nameParts = fullName.trim().split(/\s+/);
+      const first_name = nameParts.shift() || "User";
+      const last_name = nameParts.join(" ") || "User";
 
-    localStorage.setItem("accountNumber", newAccount);
+      const createUserResponse =
+        await paymentFetch.post(
+          "/account",
+          {
+            email,
+            first_name,
+            last_name,
+            currency: "NGN",
+          }
+        );
 
-    return newAccount;
+      console.log( "Payment user created:", createUserResponse?.data );
 
-  } catch (err) {
-    console.error(
-      "Payment Init Error:",
-      err?.response?.data || err.message
+      /*
+       * Try to get the ID directly from
+       * the creation response.
+       */
+      paymentUserId =
+        createUserResponse?.data?.id ||
+        createUserResponse?.data?.user_id ||
+        createUserResponse?.data?.data?.id ||
+        createUserResponse?.data?.data?.user_id;
+
+      /*
+       * -----------------------------------------------------
+       * FALLBACK:
+       * Search again if creation response did not
+       * contain the ID.
+       * -----------------------------------------------------
+       */
+
+      if (!paymentUserId) {
+        const retryResponse =
+          await paymentFetch.get(
+            "/account/users/",
+            {
+              params: { email },
+            }
+          );
+
+        const retryItems =
+          Array.isArray(
+            retryResponse?.data?.items
+          )
+            ? retryResponse.data.items
+            : [];
+
+        const retryUser =
+          retryItems.find(
+            (item) =>
+              normalizeEmail(item?.email) ===
+              email
+          );
+
+        paymentUserId =
+          retryUser?.id;
+      }
+    }
+
+    /*
+     * -------------------------------------------------------
+     * STEP 4
+     * We MUST have a payment-service user ID
+     * before creating the account.
+     * -------------------------------------------------------
+     */
+
+    if (!paymentUserId) {
+      console.error(
+        "Payment user ID could not be resolved:",
+        {
+          email,
+          returnedUsers: existingItems,
+        }
+      );
+
+      throw new Error(
+        "Payment user ID not found"
+      );
+    }
+
+    /*
+     * -------------------------------------------------------
+     * STEP 5
+     * Create payment account
+     * -------------------------------------------------------
+     */
+
+    const fullName =
+      user?.userName ||
+      user?.fullName ||
+      "User";
+
+    const accountResponse =
+      await paymentFetch.post(
+        "/account/account",
+        {
+          account_name: fullName,
+          currency: "NGN",
+          type: "saving",
+          user_id: Number(paymentUserId),
+        }
+      );
+
+    console.log(
+      "Payment account creation response:",
+      accountResponse?.data
     );
+
+    const accountNumber =
+      extractAccountNumber(
+        accountResponse
+      );
+
+    if (!accountNumber) {
+      throw new Error(
+        "Payment account number was not returned"
+      );
+    }
+
+    /*
+     * -------------------------------------------------------
+     * STEP 6
+     * Persist the account number
+     * -------------------------------------------------------
+     */
+
+    localStorage.setItem(
+      "accountNumber",
+      accountNumber
+    );
+
+    console.log(
+      "Payment account ready:",
+      accountNumber
+    );
+
+    return accountNumber;
+
+  } catch (error) {
+    console.error(
+      "Payment account initialization failed:",
+      error?.response?.data ||
+      error?.message ||
+      error
+    );
+
+    throw error;
   }
 };
 
