@@ -1,21 +1,31 @@
-
 /*
  * ============================================================
  * PAYMENT FREQUENCY HELPERS
  * ============================================================
- * weekly   -> +7 days
- * biweekly -> +14 days
- * monthly  -> +1 calendar month
  *
+ * Supported values:
+ *
+ * weekly
+ * biweekly
+ * monthly
+ *
+ * This accepts:
+ *
+ * "weekly"
+ * "Weekly"
+ * "bi-weekly"
+ * "Bi-weekly"
+ * "bi weekly"
+ * "BIWEEKLY"
  */
 
 export const normalizePaymentFrequency = (frequency) => {
-  const freq = String(frequency || "")
+  const normalized = String(frequency || "")
     .trim()
     .toLowerCase()
     .replace(/[\s_-]/g, "");
 
-  switch (freq) {
+  switch (normalized) {
     case "weekly":
       return "weekly";
 
@@ -75,18 +85,25 @@ export const calculateNextPaymentDate = (startDate, frequency) => {
  * ============================================================
  */
 
-const getLastSuccessfulPayment = (emp, transactions) => {
-  if (!emp?.contractId || !emp?.talentAssignedId) {
+export const getLastSuccessfulPayment = (
+  emp,
+  transactions = []
+) => {
+  if (
+    !emp?.contractId ||
+    !emp?.talentAssignedId
+  ) {
     return null;
   }
 
-  const key = `${emp.contractId}_${emp.talentAssignedId}`;
+  const key =
+    `${emp.contractId}_${emp.talentAssignedId}`;
 
   const empPayments = transactions.filter((trx) => {
     return (
       trx.type === "payout" &&
-      trx.status === "successful" &&
-      trx.ini_reference?.includes(`PAY-${key}`)
+      String(trx.status || "").toLowerCase() === "successful" &&
+      trx.ini_reference?.startsWith(`PAY-${key}-`)
     );
   });
 
@@ -95,15 +112,24 @@ const getLastSuccessfulPayment = (emp, transactions) => {
   }
 
   const validDates = empPayments
-    .map((trx) => new Date(trx.created_at))
-    .filter((date) => !Number.isNaN(date.getTime()));
+    .map((trx) =>
+      new Date(trx.created_at)
+    )
+    .filter(
+      (date) =>
+        !Number.isNaN(date.getTime())
+    );
 
   if (!validDates.length) {
     return null;
   }
 
   return new Date(
-    Math.max(...validDates.map((date) => date.getTime()))
+    Math.max(
+      ...validDates.map(
+        (date) => date.getTime()
+      )
+    )
   );
 };
 
@@ -114,56 +140,62 @@ const getLastSuccessfulPayment = (emp, transactions) => {
  * ============================================================
  */
 
-export const getPaymentStatus = (emp, transactions = []) => {
+export const getPaymentStatus = (
+  emp,
+  transactions = []
+) => {
   if (!emp?.paymentRate) {
     return "due";
   }
 
-  const frequency = normalizePaymentFrequency(
-    emp.paymentFrequency
-  );
+  const frequency =
+    normalizePaymentFrequency(
+      emp.paymentFrequency
+    );
 
   /*
-   * Do not silently mark an unknown frequency as paid.
+   * Do not silently treat an invalid frequency
+   * as paid.
    */
   if (!frequency) {
     console.warn(
       "Invalid payment frequency:",
       emp.paymentFrequency,
-      emp
+      {
+        employee: emp.fullName,
+        contractId: emp.contractId,
+        talentAssignedId: emp.talentAssignedId,
+      }
     );
 
     return "due";
   }
 
-  const lastPayment = getLastSuccessfulPayment(
-    emp,
-    transactions
-  );
+  const lastPayment =
+    getLastSuccessfulPayment(
+      emp,
+      transactions
+    );
 
   /*
-   * No successful payment exists.
-   * Therefore payment is due.
+   * No successful payment means this employee
+   * needs payment.
    */
   if (!lastPayment) {
     return "due";
   }
 
-  /*
-   * Calculate the NEXT payment date 
-   */
-  const nextPaymentDate = calculateNextPaymentDate(
-    lastPayment,
-    frequency
-  );
+  const nextPaymentDate =
+    calculateNextPaymentDate(
+      lastPayment,
+      frequency
+    );
 
   if (!nextPaymentDate) {
     return "due";
   }
 
-  const now = new Date();
-
-  return now >= nextPaymentDate
+  return new Date() >= nextPaymentDate
     ? "due"
     : "paid";
 };

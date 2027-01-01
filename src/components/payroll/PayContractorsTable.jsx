@@ -183,45 +183,71 @@ const PayContractorsTable = () => {
   };
 
   /* ================= FETCH BALANCE ================= */
-const fetchBalance = async () => {
+
+const fetchBalance = async (
+  accountNumberArg = null
+) => {
   try {
-
-    const storedUser = JSON.parse(localStorage.getItem("user"));
-
-    if (!storedUser?.email) {
-      console.warn("No user email found");
-      return;
-    }
-
-    /* GET ACCOUNT USING EMAIL */
-
-    const accountNumber = await initializePaymentAccount(storedUser);
-
-    console.log("Using Account Number:", accountNumber);
+    const accountNumber =
+      accountNumberArg ||
+      localStorage.getItem(
+        "accountNumber"
+      );
 
     if (!accountNumber) {
-      console.warn("Account number not found");
+      console.warn(
+        "Cannot fetch balance: no account number."
+      );
+
+      setBalance(0);
       return;
     }
 
-    const res = await getUserBalance(accountNumber);
+    console.log(
+      "Fetching balance for account:",
+      accountNumber
+    );
 
-    console.log("Balance API Response:", res);
+    const response =
+      await getUserBalance(
+        accountNumber
+      );
 
     const actualBalance =
-      res?.balance ||
-      res?.data?.balance ||
+      response?.balance ??
+      response?.data?.balance ??
+      response?.account?.balance ??
+      response?.data?.account?.balance ??
+      response?.items?.[0]?.balance ??
+      response?.data?.items?.[0]?.balance ??
       0;
 
-    console.log("Extracted Balance:", actualBalance);
+    const numericBalance =
+      Number(actualBalance);
 
-    setBalance(Number(actualBalance));
+    if (!Number.isFinite(numericBalance)) {
+      console.warn(
+        "Invalid balance returned:",
+        response
+      );
 
-    
-  } catch (err) {
+      setBalance(0);
+      return;
+    }
 
-    console.error("Balance fetch failed:", err);
+    console.log("Extracted Balance:", numericBalance);
 
+    setBalance( numericBalance );
+
+  } catch (error) {
+    console.error(
+      "Balance fetch failed:",
+      error?.response?.data ||
+      error?.message ||
+      error
+    );
+
+    setBalance(0);
   }
 };
 
@@ -236,179 +262,215 @@ const generateReference = (contractId, talentAssignedId) => {
 
 const handleAutoPayments = async () => {
   try {
-    if (!employees.length) return;
-
-    const accountNumber = localStorage.getItem("accountNumber");
-
-    if (!accountNumber) {
-      console.warn("No payment account available.");
+    if (!employees.length) {
       return;
     }
 
-    /*
-     * Fetch the latest transactions before deciding
-     * whether anyone should be paid.
-     */
-    const trxRes = await getUserTransactions(accountNumber);
-    const transactions = trxRes?.items || [];
-
-    for (const emp of employees) {
-      if (!emp.paymentRate) continue;
-
-      /*
-       * Use the SAME payment-status logic used by
-       * fetchEmployees().
-       *
-       * This prevents paymentStatus.js and automatic
-       * payment from disagreeing.
-       */
-      const paymentStatus = getPaymentStatus(
-        emp,
-        transactions
+    const accountNumber =
+      localStorage.getItem(
+        "accountNumber"
       );
 
-      if (paymentStatus !== "due") {
+    if (!accountNumber) {
+      console.warn( "No payment account available.");
+      return;
+    }
+
+    const trxRes =
+      await getUserTransactions(accountNumber);
+
+    const transactions =
+      trxRes?.items ||
+      trxRes?.data?.items ||
+      [];
+
+    for (const emp of employees) {
+      if (!emp?.paymentRate) {
         continue;
       }
 
-      const frequency = normalizePaymentFrequency(
-        emp.paymentFrequency
-      );
+      /*
+       * getPaymentStatus() is now the
+       * single source of frontend truth.
+       */
+      const status =
+        getPaymentStatus(
+          emp,
+          transactions
+        );
+
+      if (status !== "due") {
+        continue;
+      }
+
+      const frequency =
+        normalizePaymentFrequency(
+          emp.paymentFrequency
+        );
 
       if (!frequency) {
         console.warn(
-          "Skipping automatic payment because payment frequency is invalid:",
-          emp.paymentFrequency,
-          emp
+          "Skipping payment because frequency is invalid:",
+          {
+            employee: emp.fullName,
+            paymentFrequency: emp.paymentFrequency,
+            contractId: emp.contractId,
+            talentAssignedId: emp.talentAssignedId,
+          }
         );
 
         continue;
       }
 
-      /*
-       * Get the last successful payment for this employee.
-       */
-      const key = `${emp.contractId}_${emp.talentAssignedId}`;
-
-      const empTransactions = transactions.filter((trx) => {
-        return (
-          trx.type === "payout" &&
-          trx.status === "successful" &&
-          trx.ini_reference?.includes(`PAY-${key}`)
-        );
-      });
-
-      /*
-       * If there is already a successful payment,
-       * calculate the next payment date from it.
-       */
-      if (empTransactions.length) {
-        const validDates = empTransactions
-          .map((trx) => new Date(trx.created_at))
-          .filter((date) => !Number.isNaN(date.getTime()));
-
-        if (!validDates.length) {
-          continue;
-        }
-
-        const lastPayment = new Date(
-          Math.max(
-            ...validDates.map((date) => date.getTime())
-          )
+      const reference =
+        generateReference(
+          emp.contractId,
+          emp.talentAssignedId
         );
 
-        const nextPaymentDate =
-          calculateNextPaymentDate(
-            lastPayment,
-            frequency
-          );
-
-        if (!nextPaymentDate) {
-          continue;
+      console.log(
+        "Automatic payment:",
+        {
+          employee: emp.fullName,
+          frequency,
+          amount: emp.paymentRate,
+          reference,
         }
-
-        /*
-         * Extra protection:
-         * Do not pay before the calculated next payment date.
-         */
-        if (new Date() < nextPaymentDate) {
-          continue;
-        }
-      }
-
-      /*
-       * Generate a unique payment reference.
-       */
-      const reference = generateReference(
-        emp.contractId,
-        emp.talentAssignedId
       );
-
-      console.log("Automatic payment:", {
-        employee: emp.fullName,
-        frequency,
-        amount: emp.paymentRate,
-        reference,
-      });
 
       await payoutFunds({
         account_number: accountNumber,
-        amount: Number(emp.paymentRate),
+
+        amount:
+          Number(
+            emp.paymentRate
+          ),
+
         narration: `Salary payment to ${emp.fullName}`,
+
         type: "payout",
-        ini_reference: reference,
+
+        ini_reference:
+          reference,
       });
     }
 
     /*
-     * Refresh the UI after all automatic payments finish.
+     * Refresh everything after payments.
      */
     await fetchEmployees();
-    await fetchBalance();
+    await fetchBalance(
+      accountNumber
+    );
 
-  } catch (err) {
+  } catch (error) {
     console.error(
       "Auto payment failed:",
-      err?.response?.data || err.message || err
+      error?.response?.data ||
+      error?.message ||
+      error
     );
   }
 };
 
+
 useEffect(() => {
   if (!userId) return;
 
+  let cancelled = false;
+
   const init = async () => {
-    const storedUser = JSON.parse(localStorage.getItem("user"));
-
-    if (!storedUser) return;
-
     try {
-      await initializePaymentAccount(storedUser);
+      const storedUser =
+        JSON.parse(
+          localStorage.getItem("user") || "{}"
+        );
+
+      if (!storedUser?.email) {
+        console.warn("Cannot initialize payment account: user email missing.");
+        return;
+      }
+
+      /*
+       * Initialize ONCE.
+       */
+      const accountNumber =
+        await initializePaymentAccount(
+          storedUser
+        );
+
+      if (cancelled) return;
+
+      if (!accountNumber) {
+        throw new Error(
+          "Payment account number was not returned"
+        );
+      }
+
+      /*
+       * Fetch employees.
+       */
       await fetchEmployees();
-      await fetchBalance();
-    } catch (e) {
-      console.error("Init payment failed", e);
+
+      if (cancelled) return;
+
+      /*
+       * Fetch balance using the exact
+       * account we just resolved.
+       */
+      await fetchBalance( accountNumber );
+
+    } catch (error) {
+      if (cancelled) return;
+
+      console.error(
+        "Payment page initialization failed:",
+        error?.response?.data ||
+        error?.message ||
+        error
+      );
     }
   };
 
   init();
+
+  return () => {
+    cancelled = true;
+  };
 }, [userId]);
 
+
 /* RUN AUTO PAYMENT ONLY AFTER EMPLOYEES LOAD */
+
 
 useEffect(() => {
   if (!employees.length) return;
 
-  const alreadyRan = sessionStorage.getItem("auto_payment_ran");
+  const alreadyRan =
+    sessionStorage.getItem(
+      "auto_payment_ran"
+    );
 
   if (alreadyRan) return;
 
-  const timer = setTimeout(() => {
-    handleAutoPayments();
-    sessionStorage.setItem("auto_payment_ran", "true");
-  }, 2000);
+  const timer = setTimeout(
+    async () => {
+      try {
+        await handleAutoPayments();
 
-  return () => clearTimeout(timer);
+        sessionStorage.setItem(
+          "auto_payment_ran",
+          "true"
+        );
+      } catch (error) {
+        console.error( "Automatic payment attempt failed:", error);
+      }
+    },
+    2000
+  );
+
+  return () =>
+    clearTimeout(timer);
 
 }, [employees]);
 

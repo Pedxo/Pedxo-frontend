@@ -1,10 +1,9 @@
 import { useState, useEffect } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
-  getUserAccountNumber,
+  initializePaymentAccount,
   getUserContracts,
   getUserTransactions,
-  getUserAccountSummary,
 } from "../api";
 import moneybag from "../assets/svg/moneybag.svg";
 import people from "../assets/svg/people.svg";
@@ -28,63 +27,6 @@ const onboardingSteps = [
   { id: 7, name: "onboarding engineer", duration: null },
 ];
 
-const parseExpensesFromSummary = (summary) => {
-  if (summary === null || summary === undefined) return null;
-  const data = summary?.data !== undefined ? summary.data : summary;
-
-  if (typeof data === "number" && !isNaN(data)) {
-    return Math.abs(data);
-  }
-
-  // Exact property match for /transaction/user-account-summary
-  if (data?.total_expense !== undefined && data?.total_expense !== null && data?.total_expense !== "") {
-    const val = Number(data.total_expense);
-    if (!isNaN(val)) return Math.abs(val);
-  }
-
-  const possibleKeys = [
-    "total_expense",
-    "total_expenses",
-    "totalExpense",
-    "totalExpenses",
-    "total_payout",
-    "total_payouts",
-    "totalPayout",
-    "totalPayouts",
-    "total_spent",
-    "totalSpent",
-    "expenses",
-    "expense",
-    "spent",
-    "payout",
-    "payouts",
-    "total",
-    "total_amount",
-    "totalAmount",
-    "amount",
-  ];
-
-  if (typeof data === "object" && data !== null) {
-    for (const key of possibleKeys) {
-      if (data[key] !== undefined && data[key] !== null && data[key] !== "") {
-        const val = Number(data[key]);
-        if (!isNaN(val)) return Math.abs(val);
-      }
-    }
-
-    const nested = data.summary || data.account_summary || data.user_summary;
-    if (typeof nested === "object" && nested !== null) {
-      for (const key of possibleKeys) {
-        if (nested[key] !== undefined && nested[key] !== null && nested[key] !== "") {
-          const val = Number(nested[key]);
-          if (!isNaN(val)) return Math.abs(val);
-        }
-      }
-    }
-  }
-
-  return null;
-};
 
 const Overview = () => {
   const { username, userId, user } = useUser();
@@ -125,17 +67,51 @@ const Overview = () => {
     retry: 1,
   });
 
-  const {
-    data: accountNumber,
-    error: accountNumberError,
-  } = useQuery({
-    queryKey: ["user-account-number", user?.email],
-    queryFn: () => getUserAccountNumber(user.email),
-    enabled: !!user?.email,
-    refetchOnMount: "always",
-    refetchOnWindowFocus: false,
-    retry: 1,
-  });
+  
+
+  // =========================================================
+// PAYMENT ACCOUNT NUMBER
+// =========================================================
+// initializePaymentAccount() already exists in api.js.
+// 1. Finds the payment-service user.
+// 2. Finds an existing account.
+// 3. Creates the payment user if necessary.
+// 4. Creates the payment account if necessary.
+// 5. Saves and returns the account number.
+// =========================================================
+
+const {
+  data: accountNumber,
+  error: accountNumberError,
+  isLoading: isAccountLoading,
+} = useQuery({
+  queryKey: ["user-account-number", user?.email],
+
+  queryFn: () => initializePaymentAccount(user),
+
+  enabled: !!user?.email,
+
+  refetchOnMount: "always",
+  refetchOnWindowFocus: false,
+
+  retry: 1,
+});
+
+useEffect(() => {
+  if (accountNumberError) {
+    console.error(
+      "Payment account initialization failed:",
+      accountNumberError
+    );
+  }
+}, [accountNumberError]);
+
+// Use the newly returned account number first.
+// Fall back to the previously saved localStorage value.
+const activeAccountNumber =
+  accountNumber ||
+  localStorage.getItem("accountNumber");
+
 
   useEffect(() => {
     if (accountNumberError) {
@@ -143,51 +119,7 @@ const Overview = () => {
     }
   }, [accountNumberError]);
 
-  const activeAccountNumber =
-    accountNumber || localStorage.getItem("accountNumber");
-
-  const {
-    data: accountSummary,
-    error: accountSummaryError,
-  } = useQuery({
-    queryKey: ["user-account-summary", activeAccountNumber],
-    queryFn: () => getUserAccountSummary(activeAccountNumber),
-    enabled: !!activeAccountNumber,
-    refetchOnMount: "always",
-    refetchOnWindowFocus: false,
-    retry: 1,
-  });
-
-  useEffect(() => {
-    if (accountSummaryError) {
-      console.error("Account summary fetch failed:", accountSummaryError);
-    }
-  }, [accountSummaryError]);
-
-  useEffect(() => {
-    if (accountSummary) {
-      console.log("User account summary response:", accountSummary);
-      const summaryData = accountSummary?.data !== undefined ? accountSummary.data : accountSummary;
-
-      if (summaryData?.currency) {
-        setCurrencyCode(summaryData.currency);
-        setLocale(summaryData.currency === "NGN" ? "en-NG" : "en-US");
-      }
-
-      const parsedExpenses = parseExpensesFromSummary(accountSummary);
-      if (parsedExpenses !== null) {
-        console.log("Setting totalExpenses from user-account-summary:", parsedExpenses);
-        setTotalExpenses(parsedExpenses);
-      }
-    }
-  }, [accountSummary]);
-  
-
-//   useEffect(() => {
-//   if (userId) {
-//     refetch();
-//   }
-// }, [userId, refetch]);
+ 
 
   // ----------------- USER CURRENCY -----------------
   useEffect(() => {
@@ -211,10 +143,12 @@ useEffect(() => {
 
     const contractsData = contracts.data.contracts;
 
-    let expenses = 0;
+    // -------------------------------------------------------
+    // COUNT ACTIVE TALENTS
+    // -------------------------------------------------------
+
     let activeTalents = 0;
 
-    // COUNT ACTIVE TALENTS
     contractsData.forEach((contract) => {
       const assigned = Array.isArray(contract.talentAssignedId)
         ? [...new Set(contract.talentAssignedId.filter(Boolean))]
@@ -223,57 +157,102 @@ useEffect(() => {
       activeTalents += assigned.length;
     });
 
-    try {
-      const currentAccountNumber =
-        accountNumber || localStorage.getItem("accountNumber");
+    // -------------------------------------------------------
+    // CALCULATE TOTAL EXPENSES FROM TRANSACTIONS
+    // -------------------------------------------------------
 
-      if (currentAccountNumber) {
-        const summaryExpenses = parseExpensesFromSummary(accountSummary);
+    let expenses = 0;
 
-        if (summaryExpenses !== null) {
-          expenses = summaryExpenses;
-          setTotalExpenses(expenses);
-          console.log("Expenses set from account summary:", expenses);
-        } else if (accountSummaryError) {
-          let transactions = [];
+    const currentAccountNumber =
+      accountNumber ||
+      localStorage.getItem("accountNumber");
 
-          try {
-            const trxRes = await getUserTransactions(currentAccountNumber);
+    if (currentAccountNumber) {
+      try {
+        const trxRes = await getUserTransactions(
+          currentAccountNumber
+        );
 
-            transactions =
-              trxRes?.items ||
-              trxRes?.data?.items ||
-              [];
+        console.log(
+          "User transactions response:",
+          trxRes
+        );
 
-            console.log("User transactions:", transactions);
+        const transactions =
+          Array.isArray(trxRes?.items)
+            ? trxRes.items
+            : Array.isArray(trxRes?.data?.items)
+            ? trxRes.data.items
+            : Array.isArray(trxRes)
+            ? trxRes
+            : [];
 
-          } catch (err) {
-            console.error("Transaction fetch failed:", err.message);
-            transactions = [];
+        console.log(
+          "User transactions:",
+          transactions
+        );
+
+        transactions.forEach((trx) => {
+          const type = String(
+            trx?.type || ""
+          ).toLowerCase();
+
+          const status = String(
+            trx?.status || ""
+          ).toLowerCase();
+
+          const amount = Number(trx?.amount);
+
+          // Only count successful payout transactions.
+          if (
+            type === "payout" &&
+            !Number.isNaN(amount) &&
+            (
+              !status ||
+              status === "successful" ||
+              status === "success" ||
+              status === "completed"
+            )
+          ) {
+            expenses += Math.abs(amount);
           }
+        });
 
-          // FIXED TOTAL EXPENSE CALCULATION
-          transactions.forEach((trx) => {
-            if (trx.type === "payout" && Number(trx.amount) < 0) {
-              expenses += Math.abs(Number(trx.amount));
-            }
-          });
+        setTotalExpenses(expenses);
 
-          setTotalExpenses(expenses);
-          console.log("TOTAL SPENT CALCULATED FROM TRANSACTIONS:", expenses);
-        }
+        console.log(
+          "TOTAL EXPENSES:",
+          expenses
+        );
+      } catch (error) {
+        console.error(
+          "Transaction fetch failed:",
+          error?.response?.data ||
+          error?.message ||
+          error
+        );
+
+        setTotalExpenses(0);
       }
-    } catch (err) {
-      console.error("Summary fetch error:", err);
+    } else {
+      setTotalExpenses(0);
     }
 
+    // -------------------------------------------------------
     // ONBOARDING COUNT
-    const onboardingContracts = contractsData.filter((c) => {
-      const assigned = Array.isArray(c.talentAssignedId)
-        ? c.talentAssignedId.filter(Boolean)
-        : [];
-      return assigned.length === 0;
-    }).length;
+    // -------------------------------------------------------
+
+    const onboardingContracts =
+      contractsData.filter((contract) => {
+        const assigned =
+          Array.isArray(
+            contract.talentAssignedId
+          )
+            ? contract.talentAssignedId.filter(Boolean)
+            : [];
+
+        return assigned.length === 0;
+      }).length;
 
     setActiveContractors(activeTalents);
     setOnboardingCount(onboardingContracts);
@@ -281,7 +260,7 @@ useEffect(() => {
   };
 
   fetchSummary();
-}, [contracts, user, accountNumber, accountSummary, accountSummaryError, activeAccountNumber]);
+}, [contracts, accountNumber, activeAccountNumber,]);
 
   // ----------------- ONBOARDING COUNT ANIMATION -----------------
   useEffect(() => {
