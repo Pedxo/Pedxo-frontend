@@ -166,6 +166,12 @@ authFetch.interceptors.response.use(
 
     const originalRequest = error.config;
 
+     
+    if (!originalRequest) {
+      return Promise.reject(error);
+    }
+
+
     /* ===== TOKEN REFRESH ===== */
     if (error.response?.status === 401 && !originalRequest._retry) {
       originalRequest._retry = true;
